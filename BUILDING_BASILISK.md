@@ -95,7 +95,7 @@ Ollama runs on four accelerator backends. You do not need an NVIDIA card. If you
 | **NVIDIA** (compute 5.0+, driver 531+) | Windows, Linux, WSL2 | CUDA | first-class, auto-detected |
 | **AMD RDNA3+** (RX 7000, gfx1100/1101/1102) | Linux (best), Windows | ROCm v7 / HIP7 (Windows stack ships with AMD Adrenalin) | Linux auto-detects; **AMD under WSL2 is limited**, prefer native Linux or Vulkan on Windows |
 | **AMD older / iGPU, Intel Arc, other** | Linux, Windows | **Vulkan** (experimental) | broadest coverage incl. integrated GPUs; lower perf than CUDA/ROCm |
-| **Apple Silicon** (M1–M4) | macOS native | Metal (MLX on Ollama 0.19+, `OLLAMA_BACKEND=mlx`) | **no WSL**; unified memory is the VRAM; a 27B Q4 wants 32GB+ |
+| **Apple Silicon** (M1–M4) | macOS native | Metal; MLX via the `qwen3.8:27b-mlx` tag | **no WSL**; unified memory is the VRAM; a 27B Q4 wants 32GB+ |
 | **Any CPU** | all | CPU | works, slow; needs RAM ≥ model size |
 
 Ollama auto-detects whatever is present. The install command is the same everywhere; only the driver/runtime prerequisite differs per vendor (Part B1).
@@ -212,8 +212,8 @@ brew install ollama git python openssl imagemagick jq
 brew install --cask temurin          # JDK for jadx/Ghidra (Part E)
 ollama serve &                        # Metal is used automatically
 
-# optional: newer MLX backend on Ollama 0.19+
-export OLLAMA_BACKEND=mlx
+# on Apple Silicon, use the MLX-compiled model tag (set it in your env file):
+#   export BASILISK_MODEL="qwen3.8:27b-mlx"
 ```
 
 Create the env file as in 3d, but note the model lives in unified memory, so leave headroom for macOS (a 27B Q4 wants a 32GB+ Mac). Then continue to Part B.
@@ -224,25 +224,41 @@ Create the env file as in 3d, but note the model lives in unified memory, so lea
 
 Build whichever you chose in 1a. You can set up more than one and switch with `BASILISK_BACKEND`.
 
+### B0. Python virtualenv (do this before any `pip install`)
+
+The server and the Claude/other-API brains need Python packages, and Ubuntu 24.04 refuses system-wide `pip` (PEP 668). Create the venv once, now, so B2 and Part C install into it:
+
+```bash
+python3 -m venv "$BASILISK_HOME/venv"
+source "$BASILISK_HOME/venv/bin/activate"
+```
+
+Re-activate it (`source "$BASILISK_HOME/venv/bin/activate"`) in any shell where you run `pip` or the server.
+
 ### B1. Local model via Ollama (default)
 
-**Install Ollama** (Linux / WSL2; macOS users already did this via `brew` in 3f):
+**Install Ollama** (Linux / WSL2; macOS users already did this via `brew` in 3f). `qwen3.8:27b` needs **Ollama v0.32.12 or newer** (the release that added the model), so check the version and update if older:
 
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
-ollama --version
+ollama --version        # must be >= 0.32.12
 ```
 
-The same binary covers NVIDIA (CUDA), AMD (ROCm), Vulkan, and Apple Metal; it picks the backend from what it finds. Start the service (it listens on `127.0.0.1:11434`):
+The same binary covers NVIDIA (CUDA), AMD (ROCm), Vulkan, and Apple Metal; it picks the backend from what it finds.
+
+**Start the service, but mind the systemd conflict.** On Linux/WSL2 *with systemd*, the install script already registers and starts a service bound to `127.0.0.1:11434`. Running `ollama serve` by hand then fails with "address already in use". Check first:
 
 ```bash
+systemctl status ollama      # if active, it's already running: skip the manual start
+# only if NO service is running (e.g. WSL2 without systemd enabled):
 ollama serve &>/tmp/ollama.log &
 ```
 
-Confirm it actually sees your accelerator (check the log, or run a model and watch `ollama ps`):
+Confirm it sees your accelerator:
 
 ```bash
-grep -iE "cuda|rocm|vulkan|metal|inference compute" /tmp/ollama.log
+# systemd service: journalctl -u ollama --no-pager | grep -iE "cuda|rocm|vulkan|metal|inference compute"
+# manual start:    grep -iE "cuda|rocm|vulkan|metal|inference compute" /tmp/ollama.log
 # NVIDIA: nvidia-smi   |   AMD: rocminfo | grep gfx   |   Apple: Metal is implicit
 ```
 
@@ -252,13 +268,15 @@ If no accelerator is found it falls back to CPU (slow but functional). On an uns
 
 The reference build runs **`qwen3.8:27b`** (stock, not abliterated), tuned via a Modelfile and wrapped as a custom model named **`basilisk:latest`**. It runs at Q4_K_M, 32k context, ~60 tok/s fully on a 3090 Ti. An abliterated variant (`huihui_ai/qwen3.8-abliterated`) was tested and dropped because the stock model does not refuse legitimate offensive/RE work, so abliteration added nothing.
 
-Pull the base tag and record it:
+Pull the base tag and record it. On **Apple Silicon** use the MLX-compiled tag `qwen3.8:27b-mlx` instead (same 18GB, built for Metal):
 
 ```bash
-export BASILISK_MODEL="qwen3.8:27b"
+export BASILISK_MODEL="qwen3.8:27b"          # Apple Silicon: qwen3.8:27b-mlx
 sed -i "s|^export BASILISK_MODEL=.*|export BASILISK_MODEL=\"$BASILISK_MODEL\"|" ~/.basilisk.env
 ollama pull "$BASILISK_MODEL"
 ```
+
+The default build is Q4_K_M, 18GB (17GB weights + a 931MB vision encoder), 262K context, with vision/tools/thinking enabled. `qwen3.8:latest` and `qwen3.8` both alias to this.
 
 To confirm you are matching the reference machine exactly, run this **on that machine** and compare the base tag:
 
@@ -267,14 +285,14 @@ ollama list                                   # shows basilisk:latest and the ba
 ollama show basilisk --modelfile | head -1    # the FROM line = the real base tag
 ```
 
-**Confirm it fits on the GPU and check speed:**
+**Confirm it fits and check speed:**
 
 ```bash
 ollama run "$BASILISK_MODEL" "say hello in one word"
-ollama ps        # STATUS should show 100% GPU; if it shows CPU, the quant is too big for 24GB
+ollama ps        # STATUS should show 100% GPU; any CPU split kills the token rate
 ```
 
-If `ollama ps` shows any CPU split, pick a smaller quant of the same model (for example a `:q4_K_M` variant) so it fits entirely in VRAM. CPU spill is what kills the token rate.
+The default is *already* the Q4_K_M build, so there is no smaller standard quant to "drop to" without changing model. If `ollama ps` shows a CPU split on a 24GB card, context is the usual cause, not the weights. **Fix order: lower `num_ctx` in the Modelfile (below) first;** only if it still spills, move to a smaller base model (an 8B). Going the other way (`qwen3.8:27b-q8_0`) is 30GB, larger, not smaller.
 
 **Tune behaviour with a Modelfile** (this is where "Basilisk" the persona/config lives, separate from the raw base model):
 
@@ -306,7 +324,8 @@ From here the server talks to the model named `basilisk` (your tuned wrapper), n
 ```bash
 echo 'export ANTHROPIC_API_KEY="REPLACE_ME"' >> ~/.basilisk.env
 source ~/.basilisk.env
-pip install anthropic   # inside the basilisk venv created in Part C
+source "$BASILISK_HOME/venv/bin/activate"   # the venv from B0
+pip install anthropic
 ```
 
 That is the entire setup. No GPU, no model download. Switch to it with `export BASILISK_BACKEND="anthropic"`.
@@ -321,10 +340,11 @@ Any OpenAI-compatible endpoint (a hosted provider, or a local vLLM/llama.cpp ser
 
 The server is a small Python app that serves the HTML UI and forwards chat to whichever backend `BASILISK_BACKEND` names. This is what makes the brain swappable in one line.
 
-### C1. Python environment
+### C1. Python packages
+
+The venv already exists (B0). Activate it and add the server deps:
 
 ```bash
-python3 -m venv "$BASILISK_HOME/venv"
 source "$BASILISK_HOME/venv/bin/activate"
 pip install flask requests anthropic
 ```
@@ -426,7 +446,7 @@ Static analysis of Android apps: identify the framework, decompile, grep the out
 
 ### E1. Install the tools
 
-The RE toolchain is cross-platform (all of it runs on Linux, WSL2, and macOS). Commands below are **Ubuntu/Debian (apt)**. On **macOS** use `brew` (`brew install openjdk@21 jadx android-platform-tools cmake ninja`, Ghidra via `brew install --cask ghidra`, frida via `pip`). On other distros use your package manager; adb is in `android-tools`.
+The RE toolchain is cross-platform (all of it runs on Linux, WSL2, and macOS). Commands below are **Ubuntu/Debian (apt)**. On **macOS**: `brew install openjdk@21 jadx android-platform-tools cmake ninja pkg-config icu4c capstone`, Ghidra via `brew install --cask ghidra`, and `pip install frida-tools hermes-dec pyelftools requests` (blutter needs those last two on mac). On other distros use your package manager; adb is in `android-tools`.
 
 ```bash
 # Java (jadx, Ghidra need a JDK)
@@ -441,12 +461,14 @@ sudo apt -y install jadx         # or download a release zip for the newest vers
 # python venv for RE-specific tools (keep separate from the basilisk venv)
 python3 -m venv "$RE_VENV"
 source "$RE_VENV/bin/activate"
-pip install frida-tools apkutils
+pip install frida-tools apkutils hermes-dec   # hermes-dec decompiles React Native/Hermes bundles
 
-# blutter (Flutter libapp.so -> readable dart), build from source
-sudo apt -y install cmake ninja-build pkg-config
+# blutter (Flutter libapp.so -> readable dart), build from source.
+# Needs g++>=13 (Ubuntu 24.04 is fine; older releases are NOT) and handles arm64 libapp.so only.
+sudo apt -y install python3-pyelftools python3-requests git cmake ninja-build \
+    build-essential pkg-config libicu-dev libcapstone-dev
 git clone https://github.com/worawit/blutter ~/blutter
-# blutter downloads a matching dart SDK on first run
+# first run checks out + compiles a matching Dart SDK automatically
 
 # Ghidra (native .so fallback when Flutter/Hermes isn't the whole story)
 #   download the release zip, unzip, run ./ghidraRun  (needs JDK 21)
@@ -458,7 +480,8 @@ Tools summary:
 |---|---|
 | `adb` | pull APKs off a device, list packages |
 | `jadx` / `jadx-gui` | decompile DEX to readable Java (Kotlin, React Native JS-bridge glue) |
-| `blutter` | recover Dart from a Flutter app's `libapp.so` |
+| `blutter` | recover Dart from a Flutter app's `libapp.so` (arm64 only) |
+| `hermes-dec` | decompile React Native/Hermes bytecode bundles (`index.android.bundle`) |
 | Ghidra / IDA | disassemble/decompile native `.so` when logic is in C/C++ |
 | `frida` (optional) | dynamic confirmation; `frida-gadget` for unrooted devices |
 | `openssl` | decode/verify keys and certs found in the app |
@@ -559,9 +582,9 @@ Write findings up per target, keep it to vendor disclosure, static only, hardwar
 |---|---|
 | `nvidia-smi` not found in WSL | Windows NVIDIA driver too old, or run `wsl --shutdown` then reopen |
 | AMD GPU ignored, runs on CPU | ROCm v7/HIP7 not installed, card not a supported gfx target, or on WSL2 (limited) → use native Linux ROCm or the Vulkan backend |
-| Apple Mac runs on CPU not Metal | rare; reinstall Ollama. For the newer backend set `OLLAMA_BACKEND=mlx` (Ollama 0.19+) |
-| `ollama ps` shows CPU split, slow tokens | quant too big for available VRAM/unified memory; pull a smaller quant of the same model |
-| model tag not found on pull | you copied the wrong tag; re-run `ollama list` on the reference box |
+| Apple Mac runs on CPU not Metal | rare; reinstall Ollama. For best Apple performance pull the `qwen3.8:27b-mlx` tag |
+| `ollama ps` shows CPU split, slow tokens | context too large (default is already Q4_K_M, no smaller standard quant): lower `num_ctx` first, then drop to a smaller base model if still spilling |
+| model tag not found on pull | Ollama older than v0.32.12, or you copied the wrong tag; update Ollama, re-run `ollama list` on the reference box |
 | Claude backend 401 | `ANTHROPIC_API_KEY` not sourced into the server's environment |
 | `adb devices` empty in WSL2 | USB not passed through; use `usbipd-win` or run adb on the Windows host |
 | blutter fails | missing cmake/ninja, or it could not match a dart SDK; check its first-run log |
