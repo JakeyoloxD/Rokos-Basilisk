@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Blocks commits that carry a secret. Enabled by ./up.sh (git config
+# core.hooksPath .githooks) or manually:
+#   git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/secret-scan.sh"
