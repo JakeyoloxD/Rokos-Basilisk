@@ -1,0 +1,28 @@
+# --- Secrets: never commit. up.sh generates these at deploy time. ---
+.env
+.env.*
+!.env.example
+*.key
+keys/
+secret.key
+*.pem
+*_token
+*.token
+
+# --- Runtime data / state ---
+data/
+pgdata/
+ollama/
+hermes-data/
+artex/            # up.sh clones ARTEX here at deploy time
+out_*/
+re/
+
+# --- Model weights / caches ---
+*.gguf
+models/
+
+# --- OS / editor junk ---
+.DS_Store
+Thumbs.db
+*.swp

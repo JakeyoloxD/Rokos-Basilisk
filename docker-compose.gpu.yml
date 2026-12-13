@@ -1,0 +1,14 @@
+# NVIDIA GPU overlay for the model engine.
+# up.sh adds this with `-f docker-compose.yml -f docker-compose.gpu.yml`
+# only when it detects an NVIDIA GPU + the container toolkit. Without it the
+# stack still runs, on CPU (slow but functional) -- that's the portability
+# guarantee.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]

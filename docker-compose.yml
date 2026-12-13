@@ -1,0 +1,171 @@
+# ==========================================================================
+#  Rokos-Basilisk  --  one-command local security + RE workbench
+#
+#  Services:
+#    ollama    the model engine (the "brain")
+#    workbench Hermes orchestrator + REA (RE MCP) + Ghidra/JADX + ICM skill
+#    artex*    autonomous pentest engine (from published GHCR images)
+#    postgres  ARTEX's database
+#
+#  Everything shares the default network and resolves by service name, so
+#  ARTEX reaches the model at http://ollama:11434 with no host-IP hack.
+#
+#  DO NOT run this directly. Run ./up.sh -- it writes .env with generated
+#  secrets, detects your hardware, and adds the GPU overlay when present.
+# ==========================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ---- The brain -------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    # No host port: in-stack services reach it by name. This avoids clashing
+    # with a host Ollama already on 11434 (e.g. on your dev box).
+    healthcheck:
+      test: ["CMD-SHELL", "ollama ps >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ---- The orchestrator (brain's hands) --------------------------------
+  workbench:
+    build:
+      context: ./workbench
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      BASILISK_MODEL: ${BASILISK_MODEL:-qwen3.8:27b}
+      WORKBENCH_TIER: ${WORKBENCH_TIER:-heavy}
+      # So the ARTEX tool inside Hermes can dispatch pentests:
+      ARTEX_BASE_URL: http://artex:8787
+      ICM_REPO: https://github.com/RinDig/icm-architect
+    volumes:
+      # Per-person memory/skills. each instance grows its OWN memory;
+      # nothing personal ships in the image.
+      - hermes-data:/root/.hermes
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ---- Pentest engine (ARTEX, prebuilt images) -------------------------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./up.sh to generate secrets}
+      POSTGRES_DB: ${POSTGRES_DB:-artex}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging: *default-logging
+    restart: unless-stopped
+
+  artex:
+    image: ghcr.io/baarai/artex:${ARTEX_IMAGE_TAG:-0.7.1}
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      artex-runner:
+        condition: service_healthy
+    networks:
+      - default
+      - runner-net
+      - capture-net
+    environment:
+      ARTEX_PG_HOST: postgres
+      ARTEX_PG_PORT: "5432"
+      ARTEX_PG_USER: ${POSTGRES_USER:-artex}
+      ARTEX_PG_PASSWORD: ${POSTGRES_PASSWORD:?run ./up.sh to generate secrets}
+      ARTEX_PG_DBNAME: ${POSTGRES_DB:-artex}
+      ARTEX_PG_SSLMODE: disable
+      ARTEX_JWT_KEY_DIR: /app/keys
+      # Point ARTEX at the in-stack Ollama:
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-ollama}
+      ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-http://ollama:11434/v1}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-qwen3.8:27b}
+      ARTEX_LLM_PRIVATE_ENDPOINTS: ${ARTEX_LLM_PRIVATE_ENDPOINTS:-ollama:11434}
+      ARTEX_SANDBOX: required
+      ARTEX_RUNNER_URL: http://artex-runner:8789
+      ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?run ./up.sh to generate secrets}
+    ports:
+      # Host 8790 -> ARTEX 8787 (off 8787 so the Basilisk UI can keep it).
+      - "127.0.0.1:${ARTEX_HOST_PORT:-8790}:8787"
+    volumes:
+      - ./data:/app/data
+      - ./keys:/app/keys
+    logging: *default-logging
+    restart: unless-stopped
+
+  artex-runner:
+    image: ghcr.io/baarai/artex-runner:${ARTEX_IMAGE_TAG:-0.7.1}
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    networks:
+      - runner-net
+    volumes:
+      - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - ./data/tasks:/app/data/tasks
+      - ./data/egress-audit:/app/data/egress-audit
+    environment:
+      DOCKER_SOCK: /var/run/docker.sock
+      ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?run ./up.sh to generate secrets}
+      ARTEX_WORKER_IMAGE: ghcr.io/baarai/artex-worker:${ARTEX_IMAGE_TAG:-0.7.1}
+      ARTEX_EGRESS_PROXY_IMAGE: ghcr.io/baarai/artex-egress-proxy:${ARTEX_IMAGE_TAG:-0.7.1}
+      ARTEX_WORKSPACE_ROOT: /app/data/tasks
+      ARTEX_HOST_WORKSPACE_ROOT: ${ARTEX_HOST_WORKSPACE_ROOT:-./data/tasks}
+      ARTEX_AUDIT_ROOT: /app/data/egress-audit
+      ARTEX_HOST_AUDIT_ROOT: ${ARTEX_HOST_AUDIT_ROOT:-./data/egress-audit}
+      ARTEX_CAPTURE_UPSTREAM: artex:8788
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -H \"Authorization: Bearer $$ARTEX_RUNNER_TOKEN\" http://127.0.0.1:8789/v1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Per-task images the runner instantiates. up.sh pulls these with the
+  # build-only profile.
+  artex-worker:
+    image: ghcr.io/baarai/artex-worker:${ARTEX_IMAGE_TAG:-0.7.1}
+    profiles: ["build-only"]
+  artex-egress-proxy:
+    image: ghcr.io/baarai/artex-egress-proxy:${ARTEX_IMAGE_TAG:-0.7.1}
+    profiles: ["build-only"]
+
+networks:
+  runner-net:
+    internal: true
+  egress-net:
+    name: ${ARTEX_EGRESS_NET:-egress-net}
+    driver: bridge
+  capture-net:
+    name: ${ARTEX_CAPTURE_NET:-capture-net}
+    driver: bridge
+    internal: true
+
+volumes:
+  ollama:
+  hermes-data:
+  pgdata:
